@@ -1,8 +1,9 @@
-"""FastAPI 应用：readiness gate 本地演练控制面。
+"""FastAPI 应用：readiness gate + Service 弹性伸缩本地演练控制面。
 
 启动后访问：
   /        演练控制台（静态页面）
-  /docs    Swagger UI，可直接登记 Pod、触发探测、替换 Pod、试发业务请求
+  /docs    Swagger UI，可配置 Service（Pod 模板 + 上限）、发试单、
+           登记 Pod、触发探测、替换 Pod、试发业务请求
 """
 from __future__ import annotations
 
@@ -15,6 +16,7 @@ import httpx
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
 
+from .autoscaler import ServiceManager
 from .engine import ProbeEngine
 from .models import (
     BusinessRecord,
@@ -23,8 +25,11 @@ from .models import (
     DepResult,
     DepState,
     GateStatus,
+    OrderSubmitRequest,
     Pod,
     PodRegisterRequest,
+    ServiceCreateRequest,
+    WorkMockRequest,
 )
 from .store import store
 
@@ -32,12 +37,15 @@ BASE_URL = os.environ.get("APP_BASE_URL", "http://127.0.0.1:8000")
 MAX_PROBE_CONCURRENCY = int(os.environ.get("MAX_PROBE_CONCURRENCY", "2"))
 
 app = FastAPI(
-    title="Kubernetes Readiness Gate 本地演练",
-    version="1.0.0",
+    title="Kubernetes Readiness Gate + Service 弹性伸缩 本地演练",
+    version="1.1.0",
     description=(
-        "模拟 Pod 容器就绪 + 共享依赖 readiness gate。"
-        "依赖端点可预置延迟与状态码；同端点并发探测只实发一次（singleflight）；"
-        "实发并发受限；旧 UID/旧轮结果不能改写当前 gate 条件。"
+        "模拟 Pod 容器就绪 + 共享依赖 readiness gate，以及按需求自动伸缩的 "
+        "Service。依赖端点可预置延迟与状态码；同端点并发探测只实发一次"
+        "（singleflight）；实发并发受限；旧 UID/旧轮结果不能改写当前 gate "
+        "条件。Service 按「排队+在途」需求伸缩副本：新副本按模板启动并自动"
+        "探测，双就绪才接单；缩容副本跑完在途才退出，需求回升且未退出仍就绪"
+        "时恢复原 UID 接单；每笔试单至多实发一次。"
     ),
 )
 engine = ProbeEngine(store, base_url=BASE_URL,
@@ -68,10 +76,12 @@ async def mock_dep(name: str):
 
 
 @app.post("/mock/business", tags=["模拟依赖"],
-          summary="模拟业务处理端点（gate 打开后 Pod 接单时调用）")
-async def mock_business():
-    await asyncio.sleep(0.01)
-    return {"accepted": True, "ts": time.time()}
+          summary="模拟业务处理端点（可用 process_ms 指定处理时长）")
+async def mock_business(body: WorkMockRequest | None = None):
+    ms = body.process_ms if body else 10
+    if ms:
+        await asyncio.sleep(ms / 1000)
+    return {"accepted": True, "process_ms": ms, "ts": time.time()}
 
 
 # --------------------------------------------------------------------------- #
@@ -115,6 +125,7 @@ async def set_container_ready(name: str, body: ContainerReadyRequest):
     pod = store.require_pod(name)
     pod.container_ready = body.ready
     pod.updated_at = time.time()
+    services.on_pod_readiness_changed(name)  # 伸缩副本的就绪变化要重新派单
     return pod.to_dict()
 
 
@@ -199,11 +210,24 @@ async def _run_round(pod: Pod) -> dict:
     return rnd.to_dict()
 
 
+async def _trigger_probe(pod_name: str):
+    """伸缩控制器回调：新副本启动后自动触发一轮原有的依赖探测。"""
+    pod = store.get_pod(pod_name)
+    if pod is not None:
+        await _run_round(pod)
+
+
+services = ServiceManager(store, base_url=BASE_URL,
+                          probe_trigger=_trigger_probe)
+
+
 @app.post("/pods/{name}/probe", tags=["Readiness Gate"],
           summary="触发一轮依赖探测；全部依赖在时限内通过才打开 gate")
 async def probe_pod(name: str):
     pod = store.require_pod(name)
-    return await _run_round(pod)
+    rnd = await _run_round(pod)
+    services.on_pod_readiness_changed(name)  # 伸缩副本可能就绪，重新派单
+    return rnd
 
 
 # --------------------------------------------------------------------------- #
@@ -216,6 +240,10 @@ async def business_request(name: str):
     pod = store.require_pod(name)
     seq = store.next_business_seq()
     reasons = []
+    if pod.managed_by:
+        # 伸缩副本只接 Service 派单，不直接接收业务请求
+        reasons.append(
+            f"伸缩副本只接 Service 派单(managed_by={pod.managed_by})")
     if not pod.container_ready:
         reasons.append("容器未就绪(container_ready=false)")
     if pod.gate != GateStatus.OPEN:
@@ -229,7 +257,9 @@ async def business_request(name: str):
         )
         with store.lock:
             store.business_records.append(rec)
-        raise HTTPException(status_code=503, detail=rec.to_dict())
+        # 伸缩副本用 409 表示「只接 Service 派单」，其余双就绪问题用 503
+        status = 409 if pod.managed_by else 503
+        raise HTTPException(status_code=status, detail=rec.to_dict())
 
     # 条件满足：实际向模拟业务端点发包
     try:
@@ -249,6 +279,64 @@ async def business_request(name: str):
         store.business_records.append(rec)
     return {"accepted": True, "serving_uid": pod.uid,
             "pod_name": name, "record": rec.to_dict()}
+
+
+# --------------------------------------------------------------------------- #
+# Service 弹性伸缩：模板配置、试单、副本与回执查询
+# --------------------------------------------------------------------------- #
+def _require_service(name: str):
+    svc = store.get_service(name)
+    if svc is None:
+        raise HTTPException(status_code=404, detail=f"Service {name} 不存在")
+    return svc
+
+
+@app.post("/services", tags=["Service 弹性伸缩"], status_code=201,
+          summary="用一份 Pod 模板配置 Service（单副本并发上限 + 副本总上限）")
+async def create_service(body: ServiceCreateRequest):
+    if store.get_service(body.name) is not None:
+        raise HTTPException(status_code=409,
+                            detail=f"Service {body.name} 已存在")
+    svc = services.create_service(body)
+    return services.service_to_dict(svc)
+
+
+@app.get("/services", tags=["Service 弹性伸缩"],
+         summary="列出全部 Service（需求/期望副本/各副本状态）")
+async def list_services():
+    with store.lock:
+        svcs = list(store.services.values())
+    return [services.service_to_dict(s) for s in svcs]
+
+
+@app.get("/services/{name}", tags=["Service 弹性伸缩"],
+         summary="查询 Service 现状：需求、期望副本数、各副本状态与 UID")
+async def get_service(name: str):
+    return services.service_to_dict(_require_service(name))
+
+
+@app.post("/services/{name}/orders", tags=["Service 弹性伸缩"], status_code=201,
+          summary="发试单：process_ms 指定模拟后端处理时长，count 批量提交")
+async def submit_orders(name: str, body: OrderSubmitRequest):
+    svc = _require_service(name)
+    orders = services.submit_orders(svc, body.process_ms, body.count)
+    return {
+        "service": name,
+        "submitted": len(orders),
+        "demand": svc.last_demand,
+        "desired_replicas": svc.last_desired,
+        "orders": [o.to_dict() for o in orders],
+    }
+
+
+@app.get("/services/{name}/orders", tags=["Service 弹性伸缩"],
+         summary="查询试单：状态、实际接单 UID、HTTP 回执、实发次数")
+async def list_orders(name: str, state: str | None = None):
+    svc = _require_service(name)
+    orders = svc.orders
+    if state:
+        orders = [o for o in orders if o.state.value == state.upper()]
+    return [o.to_dict() for o in orders]
 
 
 # --------------------------------------------------------------------------- #
@@ -287,7 +375,8 @@ async def reset_all():
 async def healthz():
     return {"ok": True,
             "max_probe_concurrency": MAX_PROBE_CONCURRENCY,
-            "pods": len(store.pods)}
+            "pods": len(store.pods),
+            "services": len(store.services)}
 
 
 @app.get("/", include_in_schema=False, summary="演练控制台")

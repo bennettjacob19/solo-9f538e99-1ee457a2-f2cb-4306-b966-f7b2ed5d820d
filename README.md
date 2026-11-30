@@ -1,8 +1,9 @@
-# Kubernetes Readiness Gate 本地演练（FastAPI）
+# Kubernetes Readiness Gate + Service 弹性伸缩 本地演练（FastAPI）
 
-模拟 Kubernetes 中「容器就绪 + 共享依赖 readiness gate」的判定过程，全部在一个
-FastAPI 进程内完成，依赖端点可预置**可调延迟和状态码**，用于本地演练超时、失败、
-同名替换、并发归并等场景。
+模拟 Kubernetes 中「容器就绪 + 共享依赖 readiness gate」的判定过程，以及按
+需求自动伸缩副本的 **Service**，全部在一个 FastAPI 进程内完成。依赖端点可
+预置**可调延迟和状态码**，试单可指定**模拟后端处理时长**，用于本地演练超时、
+失败、同名替换、并发归并、弹性伸缩、缩容恢复等场景。
 
 ## 它模拟了什么
 
@@ -11,8 +12,26 @@ FastAPI 进程内完成，依赖端点可预置**可调延迟和状态码**，�
 - 一轮探测中**所有依赖都在各自时限内通过**，readiness gate 才打开（`OPEN`）。
 - 旧 UID 或旧轮次的结果**不能改写当前条件**（同名替换后旧轮仅归档）。
 - 业务请求只发给「容器就绪 **且** gate OPEN」的 Pod，返回实际接单的 UID。
+- **Service**：用一份 Pod 模板配置「单副本并发上限 + 副本总上限」，按试单
+  需求自动伸缩副本，新副本自动触发原依赖探测，双就绪才接单。
 
-## 两个关键并发语义
+## Service 弹性伸缩语义
+
+- **需求** = 排队中的试单 + 实发未结束的试单；
+  **期望副本数** = `ceil(需求 / 单副本并发上限)`，最多取**副本总上限**，无单时为 0。
+- **启动中**（STARTING）与**待回收**（DRAINING）的副本都计入副本总上限。
+- 新副本按 Pod 模板登记，**自动触发一轮原有的依赖探测**；
+  容器与 gate **双就绪**（READY）才接单。
+- **派单不等待**：任何就绪副本有余量即派单，排队单不为启动中的副本空等。
+- **缩容**：多余副本转 DRAINING（先停收新单），**在途请求跑完才退出**（删除 Pod）。
+- **需求回升**：未退出且仍就绪的 DRAINING 副本**恢复原 UID** 直接接单，
+  有空位即可接新单；恢复不够且未达总上限时才新建副本。
+- 每笔试单**至多实发一次**（QUEUED→DISPATCHED 只发生一次，失败不重试），
+  可查副本状态、实际接单 UID 和 HTTP 回执。
+- **伸缩副本只接 Service 派单**（`/pods/{name}/business` 对其返回 409）；
+  单独登记的 Pod 照常接单。
+
+## 两个关键并发语义（探测）
 
 1. **singleflight（同端点归并）**：多个 Pod 同时探测同一端点（method+URL）时只实发
    一次 HTTP 请求，所有等待者共享结果。每个等待者**各自计时**；先超时者只取消自己的
@@ -46,14 +65,19 @@ APP_BASE_URL=http://127.0.0.1:8000 MAX_PROBE_CONCURRENCY=2 \
 
 | 方法 | 路径 | 作用 |
 | --- | --- | --- |
+| POST | `/services` | 用 Pod 模板配置 Service：单副本并发上限 + 副本总上限 |
+| GET  | `/services`、`/services/{name}` | 查询需求、期望副本数、各副本状态与 UID |
+| POST | `/services/{name}/orders` | 发试单：`process_ms` 指定模拟后端处理时长，`count` 批量 |
+| GET  | `/services/{name}/orders` | 查试单：状态、实际接单 UID、HTTP 回执、实发次数 |
 | POST | `/mock/deps/{name}/config` | 预置依赖延迟(ms)与状态码 |
 | GET  | `/mock/deps/{name}` | 模拟依赖端点 |
+| POST | `/mock/business` | 模拟业务处理端点（`process_ms` 指定处理时长） |
 | POST | `/pods` | 登记 Pod（UID 自动生成或外部指定、依赖、时限、容器就绪） |
 | GET  | `/pods`、`/pods/{name}` | 查询 Pod 现状 |
 | PUT  | `/pods/{name}/container-ready` | 更新容器就绪状态 |
 | POST | `/pods/{name}/replace` | 同名替换：新 UID、归档旧 UID、gate 复位 PENDING |
 | POST | `/pods/{name}/probe` | 触发一轮探测，返回该轮完整结果 |
-| POST | `/pods/{name}/business` | 试发业务请求；双就绪才接单，返回 `serving_uid` |
+| POST | `/pods/{name}/business` | 试发业务请求；双就绪才接单，返回 `serving_uid`（伸缩副本 409） |
 | GET  | `/rounds?pod=` | 每轮探测的不可变档案（含 `applied` 是否对当前 UID 生效） |
 | GET  | `/probe-records` | 实际发包记录（归并等待者、排队/实发耗时、HTTP 状态） |
 | GET  | `/business-records?pod=` | 业务接单/拒收记录 |
@@ -91,27 +115,67 @@ curl localhost:8000/rounds
 curl localhost:8000/probe-records
 ```
 
+## 演练步骤（Service 弹性伸缩：缩容后恢复原 UID 接单）
+
+单副本并发上限 2、副本总上限 2。两副本各剩一笔慢单时触发缩容，
+再同时补两笔慢单，验证待回收副本以**原 UID** 在旧单结束前各接一笔：
+
+```bash
+# 1. 依赖即时响应；创建 Service（模板 + 上限）
+curl -XPOST localhost:8000/mock/deps/redis/config \
+  -H 'Content-Type: application/json' -d '{"delay_ms":0,"status":200}'
+curl -XPOST localhost:8000/services -H 'Content-Type: application/json' -d '{
+  "name":"web","max_replicas":2,"max_concurrent_per_replica":2,
+  "template":{"dependencies":[{"name":"redis"}],
+              "timeout_seconds":2.0,"container_ready":true}}'
+
+# 2. 两慢两快交替发 4 笔 → 自动弹 2 个副本，各接 2 笔（上限 2）
+curl -XPOST localhost:8000/services/web/orders -d '{"process_ms":2500}' -H 'Content-Type: application/json'
+curl -XPOST localhost:8000/services/web/orders -d '{"process_ms":150}'  -H 'Content-Type: application/json'
+curl -XPOST localhost:8000/services/web/orders -d '{"process_ms":150}'  -H 'Content-Type: application/json'
+curl -XPOST localhost:8000/services/web/orders -d '{"process_ms":2500}' -H 'Content-Type: application/json'
+
+# 3. 快单跑完后：每副本各剩 1 笔慢单 → 需求 2 → 期望 1 → 一个副本 DRAINING
+curl localhost:8000/services/web     # 看到 DRAINING + inflight=1
+
+# 4. 同时补两笔慢单 → 需求 4 → 期望 2 → 待回收副本恢复原 UID 接单
+curl -XPOST localhost:8000/services/web/orders \
+  -H 'Content-Type: application/json' -d '{"process_ms":2500,"count":2}'
+# 响应中两笔新单的 serving_uid 正是两个副本的原 UID（各接一笔），
+# 且此时旧慢单尚未结束（/services/web/orders 可查状态与 HTTP 回执）
+
+# 5. 全部跑完后无单 → 副本退出缩到零
+curl localhost:8000/services/web
+```
+
 ## 测试
 
 ```bash
 .venv/bin/pip install pytest
-.venv/bin/pytest -s tests/test_e2e.py
+.venv/bin/pytest -s tests/
 ```
 
-测试以子进程方式启动真实 uvicorn，通过 HTTP 端到端验证 6 个场景：
-短时限先超时与恢复、singleflight 归并+独立计时、并发闸门分批、同名替换旧轮失效、
-非预期状态码与业务 gate 拒收/接单、轮次档案完整性。
+测试以子进程方式启动真实 uvicorn，通过 HTTP 端到端验证：
+
+- `tests/test_e2e.py`（6 个）：短时限先超时与恢复、singleflight 归并+独立计时、
+  并发闸门分批、同名替换旧轮失效、非预期状态码与业务 gate 拒收/接单、轮次档案完整性。
+- `tests/test_service_autoscale.py`（5 个，单副本并发上限均为 2）：从零弹起
+  （自动建副本、自动探测、双就绪接单、至多实发一次、无单缩到零）、就绪副本
+  有余量即派单不等启动、**缩容后同时补两笔慢单→待回收副本恢复原 UID 在旧单
+  结束前各接一笔**、伸缩副本只接 Service 派单而单独登记 Pod 照常接单、
+  启动中副本计入副本总上限。
 
 ## 目录结构
 
 ```
 app/
-  models.py    # Pod / Round / ProbeRecord 等内存模型与请求体
-  store.py     # 进程内集中注册表
-  engine.py    # ProbeEngine：singleflight + 并发信号量 + 独立计时
-  main.py      # FastAPI 路由（mock 依赖、Pod、探测、业务、档案）
+  models.py      # Pod / Round / ProbeRecord / Service / Replica / Order 等内存模型与请求体
+  store.py       # 进程内集中注册表
+  engine.py      # ProbeEngine：singleflight + 并发信号量 + 独立计时
+  autoscaler.py  # ServiceManager：需求计算、伸缩调和、派单、缩容恢复
+  main.py        # FastAPI 路由（mock 依赖、Pod、探测、业务、Service、档案）
   static/index.html  # 演练控制台
-tests/test_e2e.py
+tests/test_e2e.py / tests/test_service_autoscale.py
 docker-compose.yml / Dockerfile / requirements.txt
 ```
 
@@ -122,3 +186,6 @@ docker-compose.yml / Dockerfile / requirements.txt
 - singleflight 的归并键是 `method + URL`，不区分请求头/请求体。
 - 探测超时是每依赖独立计时（`timeout_seconds` 可在依赖项上单独覆盖），
   不是整轮统一截止时间。
+- 伸缩副本探测失败（gate CLOSED）会停在 STARTING；修正依赖配置后可手动
+  `POST /pods/{name}/probe` 重探，就绪后自动接排队单。
+- 缩容挑选副本时优先回收在途少的，并列时回收较新的；恢复时按创建顺序。

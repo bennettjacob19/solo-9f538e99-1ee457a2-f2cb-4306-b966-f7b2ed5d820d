@@ -1,4 +1,4 @@
-"""进程内集中注册表：Pod、轮次、发包记录、模拟依赖配置。"""
+"""进程内集中注册表：Pod、轮次、发包记录、模拟依赖配置、Service。"""
 from __future__ import annotations
 
 import threading
@@ -9,6 +9,7 @@ from .models import (
     Pod,
     ProbeRecord,
     Round,
+    Service,
 )
 
 
@@ -22,9 +23,12 @@ class Store:
         self.business_records: list[BusinessRecord] = []
         # name -> 模拟依赖配置（延迟毫秒、状态码）
         self.dep_mocks: dict[str, DepMockConfigRequest] = {}
+        # name -> Service（弹性伸缩配置与副本/试单状态）
+        self.services: dict[str, Service] = {}
         self._round_seq = 0
         self._probe_seq = 0
         self._business_seq = 0
+        self._order_seq = 0
 
     # ------------------------------------------------------------------ #
     def next_round_id(self) -> int:
@@ -41,6 +45,15 @@ class Store:
         with self.lock:
             self._business_seq += 1
             return self._business_seq
+
+    def next_order_id(self) -> int:
+        with self.lock:
+            self._order_seq += 1
+            return self._order_seq
+
+    def get_service(self, name: str) -> Service | None:
+        with self.lock:
+            return self.services.get(name)
 
     def new_round(self, pod: Pod) -> Round:
         rid = self.next_round_id()
@@ -83,9 +96,11 @@ class Store:
             self.probe_records.clear()
             self.business_records.clear()
             self.dep_mocks.clear()
+            self.services.clear()
             self._round_seq = 0
             self._probe_seq = 0
             self._business_seq = 0
+            self._order_seq = 0
 
 
 # 单例

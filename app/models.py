@@ -63,7 +63,8 @@ class DepSpec(BaseModel):
 class Pod:
     def __init__(self, name: str, dependencies: list[DepSpec],
                  timeout_seconds: float, container_ready: bool,
-                 uid: Optional[str] = None):
+                 uid: Optional[str] = None,
+                 managed_by: Optional[str] = None):
         self.name = name
         self.uid = uid or new_uid()
         self.dependencies = dependencies
@@ -75,6 +76,8 @@ class Pod:
         self.updated_at = now_ts()
         # 历史 UID 档案（同名替换产生）
         self.history: list[dict] = []
+        # 非空表示这是 Service 的伸缩副本：只接 Service 派单
+        self.managed_by = managed_by
 
     def to_dict(self) -> dict:
         return {
@@ -85,6 +88,7 @@ class Pod:
             "current_round_id": self.current_round_id,
             "timeout_seconds": self.timeout_seconds,
             "dependencies": [d.model_dump() for d in self.dependencies],
+            "managed_by": self.managed_by,
             "registered_at": self.registered_at,
             "updated_at": self.updated_at,
             "history": self.history,
@@ -235,3 +239,122 @@ class DepMockConfigRequest(BaseModel):
 
 class ProbeRequest(BaseModel):
     pass
+
+
+# --------------------------------------------------------------------------- #
+# Service 弹性伸缩：Pod 模板 + 副本 + 试单
+# --------------------------------------------------------------------------- #
+class PodTemplate(BaseModel):
+    """Service 新副本的启动模板（与手动登记 Pod 相同的字段）。"""
+    dependencies: list[DepSpec] = Field(default_factory=list)
+    timeout_seconds: float = Field(2.0, gt=0, description="本轮探测等待时限")
+    container_ready: bool = Field(True, description="新副本的容器就绪状态")
+
+
+class ServiceCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1)
+    max_replicas: int = Field(..., ge=1, le=100,
+                              description="副本总上限（启动中与待回收副本都计入）")
+    max_concurrent_per_replica: int = Field(
+        ..., ge=1, le=1000, description="单副本并发上限（同时在途的试单数）")
+    template: PodTemplate = Field(default_factory=PodTemplate)
+
+
+class OrderSubmitRequest(BaseModel):
+    process_ms: int = Field(100, ge=0, le=60000,
+                            description="模拟后端处理时长（毫秒）")
+    count: int = Field(1, ge=1, le=200, description="本次提交的试单笔数")
+
+
+class WorkMockRequest(BaseModel):
+    process_ms: int = Field(10, ge=0, le=60000,
+                            description="模拟后端处理时长（毫秒）")
+
+
+class ReplicaState(str, Enum):
+    STARTING = "STARTING"    # 已按模板创建，探测/就绪未完成；计入副本总上限
+    READY = "READY"          # 容器与 gate 双就绪，可接单
+    DRAINING = "DRAINING"    # 待回收：停收新单，在途跑完才退出；计入副本总上限
+    EXITED = "EXITED"        # 已退出（Pod 已删除），仅留档案
+
+
+class OrderState(str, Enum):
+    QUEUED = "QUEUED"          # 排队中（计入需求）
+    DISPATCHED = "DISPATCHED"  # 已实发、未结束（计入需求）
+    DONE = "DONE"
+    FAILED = "FAILED"
+
+
+class Replica:
+    """Service 管理的一个伸缩副本，与 store.pods 中的同名 Pod 一一对应。"""
+
+    def __init__(self, seq: int, name: str, uid: str):
+        self.seq = seq
+        self.name = name
+        self.uid = uid  # 副本存续期间 UID 不变；恢复接单时沿用原 UID
+        self.state: ReplicaState = ReplicaState.STARTING
+        self.created_at = now_ts()
+        self.ready_at: Optional[float] = None
+        self.drained_at: Optional[float] = None
+        self.exited_at: Optional[float] = None
+        self.restore_count = 0  # 待回收中被恢复接单的次数
+
+
+class Order:
+    """一笔试单。QUEUED→DISPATCHED 只发生一次，实发至多一次，不重试。"""
+
+    def __init__(self, order_id: int, service: str, process_ms: int):
+        self.id = order_id
+        self.service = service
+        self.process_ms = process_ms
+        self.state: OrderState = OrderState.QUEUED
+        self.replica_name: Optional[str] = None
+        self.serving_uid: Optional[str] = None  # 实际接单的副本 UID
+        self.attempts = 0  # 实发次数，至多 1
+        self.receipt: Optional[dict] = None  # HTTP 回执
+        self.queued_at = now_ts()
+        self.dispatched_at: Optional[float] = None
+        self.finished_at: Optional[float] = None
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "service": self.service,
+            "process_ms": self.process_ms,
+            "state": self.state.value,
+            "replica_name": self.replica_name,
+            "serving_uid": self.serving_uid,
+            "attempts": self.attempts,
+            "receipt": self.receipt,
+            "queued_at": self.queued_at,
+            "dispatched_at": self.dispatched_at,
+            "finished_at": self.finished_at,
+        }
+
+
+class Service:
+    """一份 Pod 模板 + 单副本并发上限 + 副本总上限的弹性伸缩配置。"""
+
+    def __init__(self, name: str, template: PodTemplate,
+                 max_replicas: int, max_concurrent_per_replica: int):
+        self.name = name
+        self.template = template
+        self.max_replicas = max_replicas
+        self.max_concurrent_per_replica = max_concurrent_per_replica
+        self.replicas: list[Replica] = []
+        self.orders: list[Order] = []
+        self.replica_seq = 0
+        self.last_demand = 0
+        self.last_desired = 0
+        self.created_at = now_ts()
+
+    def queued_orders(self) -> list[Order]:
+        return [o for o in self.orders if o.state == OrderState.QUEUED]
+
+    def inflight_orders(self) -> list[Order]:
+        return [o for o in self.orders if o.state == OrderState.DISPATCHED]
+
+    def replica_inflight(self, replica_name: str) -> int:
+        return sum(1 for o in self.orders
+                   if o.state == OrderState.DISPATCHED
+                   and o.replica_name == replica_name)
